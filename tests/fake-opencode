@@ -1,0 +1,25 @@
+#!/bin/sh
+# Stand-in for `opencode run --format json`, driven by $FAKE_MODE.
+if [ -n "$FAKE_ARGS_FILE" ]; then
+  printf '%s\n' "$@" > "$FAKE_ARGS_FILE"
+fi
+
+case "$FAKE_MODE" in
+  error)
+    printf '%s\n' '{"type":"error","sessionID":"ses_fake","error":{"type":"unknown","message":"Agent not found"}}'
+    exit 1
+    ;;
+  crash)
+    echo 'boom' >&2
+    exit 2
+    ;;
+  slow)
+    exec sleep 10
+    ;;
+  *)
+    printf '%s\n' '{"type":"step_start","sessionID":"ses_fake","part":{"type":"step-start"}}'
+    printf '%s\n' '{"type":"tool_use","sessionID":"ses_fake","part":{"type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"ls"}}}}'
+    printf '%s\n' '{"type":"text","sessionID":"ses_fake","part":{"id":"p1","type":"text","text":"Line one.\nLine two."}}'
+    printf '%s\n' '{"type":"step_finish","sessionID":"ses_fake","part":{"type":"step-finish","reason":"stop"}}'
+    ;;
+esac

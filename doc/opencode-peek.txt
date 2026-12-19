@@ -1,0 +1,146 @@
+*opencode-peek.txt*  Ask opencode about your code, inline
+
+==============================================================================
+CONTENTS                                              *opencode-peek-contents*
+
+  1. Introduction ............................ |opencode-peek-intro|
+  2. Usage ................................... |opencode-peek-usage|
+  3. Mappings ................................ |opencode-peek-mappings|
+  4. Configuration ........................... |opencode-peek-config|
+  5. Lua API ................................. |opencode-peek-api|
+
+==============================================================================
+1. Introduction                                          *opencode-peek-intro*
+
+opencode-peek asks opencode (https://opencode.ai) a question about the code
+under the cursor, or about the selected lines. While opencode works, you keep
+editing; one virtual line under that code shows the question and its state.
+Open it to read the answer in a floating window and to ask follow-up
+questions in the same opencode session.
+
+Requirements:
+- Neovim 0.10 or later
+- opencode 2.x on your 'path'
+
+Calling `setup()` is optional. Run |:checkhealth| `opencode-peek` to check
+the installation.
+
+==============================================================================
+2. Usage                                                 *opencode-peek-usage*
+
+                                                               *:OpencodePeek*
+:OpencodePeek	On a line with a question: open it (see below).
+		Otherwise ask about the lines around the cursor (see
+		`context_lines`): a small input window asks for the
+		question. <CR> sends it, <Esc> cancels.
+
+:OpencodePeek {question}
+		Ask {question} about the lines around the cursor.
+
+:{range}OpencodePeek [question]
+		Ask about the lines in {range}, e.g. after a Visual
+		selection.
+
+                                                          *:OpencodePeekClear*
+:OpencodePeekClear
+		Remove all questions in the current buffer and cancel
+		their requests.
+
+After you ask, the focus stays where it was. A virtual line under the code
+shows the question, prefixed with its state:
+
+  ⠋		opencode is working (animated)
+  ✓		answered
+  ✗		failed; open it to see the error
+  -		cancelled
+
+The line moves with the code when you edit above it. Questions run in the
+background, so several can run at once.
+
+Opening a question shows the conversation in a floating window below its
+line, and focuses it. The window closes when you leave it; the question stays.
+In it:
+
+  i		Ask a follow-up question in the same opencode session.
+  <C-c>		Cancel the running request.
+  D		Delete the question, its answer and its virtual line.
+  q, <Esc>	Close the window.
+
+==============================================================================
+3. Mappings                                           *opencode-peek-mappings*
+
+                                                    *<Plug>(opencode-peek)*
+<Plug>(opencode-peek)
+		Normal mode: like |:OpencodePeek|: open the question on
+		the cursor line, or ask one.
+		Visual mode: ask about the selected lines.
+
+No keys are mapped by default. Example: >lua
+    vim.keymap.set({ 'n', 'x' }, '<leader>oq', '<Plug>(opencode-peek)')
+<
+==============================================================================
+4. Configuration                                        *opencode-peek-config*
+
+Defaults: >lua
+    require('opencode-peek').setup({
+      cmd = 'opencode',
+      agent = 'plan',
+      model = nil,
+      context_lines = 20,
+      timeout_ms = 120000,
+      extra_args = {},
+      ui = {
+        border = 'rounded',
+        max_width = 80,
+        max_height = 20,
+        input_width = 60,
+      },
+    })
+<
+cmd		The opencode executable.
+agent		The opencode agent that answers. `plan` cannot edit files
+		but may run shell commands, as your opencode permissions
+		allow. Define a stricter agent in opencode's config to
+		restrict it further.
+model		Model as `provider/model`. `nil` uses opencode's default.
+context_lines	Lines sent above and below the cursor when no range is
+		given.
+timeout_ms	The request is stopped after this many milliseconds.
+extra_args	Extra arguments for `opencode run`.
+ui.border	Border of the floating windows, see |nvim_open_win()|.
+ui.max_width	Maximum width of the answer window.
+ui.max_height	Maximum height of the answer window.
+ui.input_width	Width of the question input.
+
+The answer buffer has the filetype `opencode-peek` and is highlighted as
+Markdown.
+
+==============================================================================
+5. Lua API                                                 *opencode-peek-api*
+
+require('opencode-peek').setup({opts})              *opencode-peek.setup()*
+		Overrides the defaults with {opts}. See
+		|opencode-peek-config|.
+
+require('opencode-peek').ask({opts})                  *opencode-peek.ask()*
+		Ask a new question. {opts} may contain:
+		- `question` (string): skip the input window.
+		- `range` ({start, end}): 1-based lines to ask about,
+		  instead of the lines around the cursor.
+
+require('opencode-peek').open()                      *opencode-peek.open()*
+		Open the question on the cursor line. Returns false when
+		there is none.
+
+require('opencode-peek').peek()                      *opencode-peek.peek()*
+		|opencode-peek.open()|, or |opencode-peek.ask()| when there
+		is no question on the cursor line.
+
+require('opencode-peek').close()                    *opencode-peek.close()*
+		Close the answer window. Questions are kept.
+
+require('opencode-peek').clear({bufnr})             *opencode-peek.clear()*
+		Remove all questions in {bufnr} (default: the current
+		buffer) and cancel their requests.
+
+ vim:tw=78:ts=8:noet:ft=help:norl:
