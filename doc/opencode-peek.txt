@@ -10,6 +10,7 @@ CONTENTS                                              *opencode-peek-contents*
   3. Mappings ................................ |opencode-peek-mappings|
   4. Configuration ........................... |opencode-peek-config|
   5. Lua API ................................. |opencode-peek-api|
+  6. Side panel .............................. |opencode-peek-panel|
 
 ==============================================================================
 1. Introduction                                          *opencode-peek-intro*
@@ -17,8 +18,8 @@ CONTENTS                                              *opencode-peek-contents*
 opencode-peek asks opencode (https://opencode.ai) a question about the code
 under the cursor, or about the selected lines. While opencode works, you keep
 editing; one virtual line under that code shows the question and its state.
-Open it to read the answer in a floating window and to ask follow-up
-questions in the same opencode session.
+Open it to read the answer in a floating window, or in a side panel, and to
+ask follow-up questions in the same opencode session.
 
 Requirements:
 - Neovim 0.11 or later
@@ -35,7 +36,8 @@ the installation.
 		Otherwise ask about the lines around the cursor (see
 		`context_lines`): a small input window asks for the
 		question. <CR> sends it, <Esc> cancels.
-		In the answer window: close it.
+		In the answer window: close it. In the side panel: go
+		back to the code.
 
 :OpencodePeek {question}
 		Ask {question} about the lines around the cursor.
@@ -48,6 +50,10 @@ the installation.
 :OpencodePeekClear
 		Remove all questions in the current buffer and cancel
 		their requests.
+
+                                                          *:OpencodePeekPanel*
+:OpencodePeekPanel
+		Open or close the side panel. See |opencode-peek-panel|.
 
 After you ask, the focus stays where it was. A virtual line under the code
 shows the question, prefixed with its state:
@@ -85,8 +91,13 @@ In it:
 		the cursor line, or ask one.
 		Visual mode: ask about the selected lines.
 
+                                              *<Plug>(opencode-peek-panel)*
+<Plug>(opencode-peek-panel)
+		Like |:OpencodePeekPanel|.
+
 No keys are mapped by default. Example: >lua
     vim.keymap.set({ 'n', 'x' }, '<leader>oq', '<Plug>(opencode-peek)')
+    vim.keymap.set('n', '<leader>op', '<Plug>(opencode-peek-panel)')
 <
 ==============================================================================
 4. Configuration                                        *opencode-peek-config*
@@ -105,6 +116,8 @@ Defaults: >lua
         max_width = 80,
         max_height = 20,
         input_width = 60,
+        layout = 'float',
+        panel_width = 0.3,
       },
     })
 <
@@ -127,6 +140,12 @@ ui.border	Border of the floating windows, see |nvim_open_win()|.
 ui.max_width	Maximum width of the answer window.
 ui.max_height	Maximum height of the answer window.
 ui.input_width	Width of the question input.
+ui.layout	Where conversations are shown: `'float'` below the
+		question's line, or `'panel'` to always use the side
+		panel (asking a question opens it). The panel can be
+		toggled with either value.
+ui.panel_width	Width of the side panel: a fraction of the screen when
+		below 1 (`0.3` is 30%), else a number of columns.
 
 The answer buffer has the filetype `opencode-peek` and is highlighted as
 Markdown.
@@ -139,24 +158,56 @@ require('opencode-peek').setup({opts})              *opencode-peek.setup()*
 		|opencode-peek-config|.
 
 require('opencode-peek').ask({opts})                  *opencode-peek.ask()*
-		Ask a new question. {opts} may contain:
+		Ask a new question. In the answer window or the panel,
+		leave it instead. {opts} may contain:
 		- `question` (string): skip the input window.
 		- `range` ({start, end}): 1-based lines to ask about,
 		  instead of the lines around the cursor.
 
 require('opencode-peek').open()                      *opencode-peek.open()*
-		Open the question on the cursor line. Returns false when
-		there is none.
+		Open the question on the cursor line, in the side panel
+		when it is open in the current tab page or `ui.layout`
+		is `'panel'`. Returns false when there is none.
 
 require('opencode-peek').peek()                      *opencode-peek.peek()*
 		|opencode-peek.open()|, or |opencode-peek.ask()| when there
-		is no question on the cursor line.
+		is no question on the cursor line or the side panel is
+		open.
 
 require('opencode-peek').close()                    *opencode-peek.close()*
-		Close the answer window. Questions are kept.
+		Close the answer window and the side panel. Questions
+		are kept.
+
+require('opencode-peek').toggle_panel()      *opencode-peek.toggle_panel()*
+		Open the side panel without focusing it, or close it.
 
 require('opencode-peek').clear({bufnr})             *opencode-peek.clear()*
 		Remove all questions in {bufnr} (default: the current
 		buffer) and cancel their requests.
+
+==============================================================================
+6. Side panel                                            *opencode-peek-panel*
+
+|:OpencodePeekPanel| opens a window at the right edge of the screen (see
+`ui.panel_width`) without taking the focus. Running it again closes it.
+
+The panel shows the conversation of the question on the cursor line, and
+switches when the cursor moves to another question. On other lines it keeps
+showing the last one. While it is open:
+
+- |<Plug>(opencode-peek)| always asks a new question, even on a line that
+  has one (the panel already shows that one; `D` in the panel removes the
+  newest question of a line to show the older one).
+- New questions show their progress and answer in it; no float pops up.
+- Moving the cursor does not close it.
+
+Go into the panel with |CTRL-W_l| (or |opencode-peek.open()|). In it, `i`,
+`<C-c>` and `D` work as in the answer window, |<Plug>(opencode-peek)| goes
+back to the code, and `q` closes the panel.
+
+The panel lives in one tab page: in other tab pages answers use floats, and
+|:OpencodePeekPanel| there moves the panel. Quitting the last code window of
+the tab page (|:quit|) closes the panel too; if other windows close and the
+panel would be left alone, it becomes an ordinary empty window.
 
  vim:tw=78:ts=8:noet:ft=help:norl:

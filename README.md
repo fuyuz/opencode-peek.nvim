@@ -16,6 +16,9 @@ an LSP hover: the focus stays in your code and moving the cursor closes it. Pres
 key on the question's line to open it again and step into it, and ask follow-up questions
 there; they continue the same opencode session.
 
+Prefer to keep answers in view? Toggle a side panel with `:OpencodePeekPanel`: it shows
+the conversation of the question under the cursor and follows you as you move.
+
 - Pure Lua, no dependencies
 - Uses opencode's read-only `plan` agent by default, so it answers questions rather than editing files
 - Sends the file path and the surrounding lines, so opencode can read more of the project when it needs to
@@ -50,10 +53,11 @@ vim.keymap.set({ 'n', 'x' }, '<leader>oq', '<Plug>(opencode-peek)')
 
 | Command                    | What it does                                                         |
 | -------------------------- | -------------------------------------------------------------------- |
-| `:OpencodePeek`            | On a line with a question: open it. Otherwise: ask about the lines around the cursor. In the answer window: close it |
+| `:OpencodePeek`            | On a line with a question: open it. Otherwise: ask about the lines around the cursor. In the answer window: close it. In the side panel: go back to the code |
 | `:'<,'>OpencodePeek`       | Ask about the selected lines                                         |
 | `:OpencodePeek {question}` | Ask without the input prompt                                         |
 | `:OpencodePeekClear`       | Remove all questions in the current buffer                           |
+| `:OpencodePeekPanel`       | Open or close the side panel                                         |
 
 In the question prompt, `<CR>` sends and `<Esc>` cancels.
 
@@ -79,16 +83,39 @@ In the answer window, which closes when you leave it:
 
 The answer is rendered as Markdown (with Tree-sitter when the `markdown` parser is available).
 
+### Side panel
+
+`:OpencodePeekPanel` (or `<Plug>(opencode-peek-panel)`) opens a panel at the right edge,
+30% of the screen wide, without taking the focus. Running it again closes it.
+
+- It shows the conversation of the question on the cursor line, and switches when you move
+  to another question. On other lines it keeps showing the last one.
+- While it is open, the `<Plug>(opencode-peek)` key always asks a new question, even on a
+  line that has one (the panel already shows that one). New questions and their answers
+  appear in the panel instead of popping up.
+- Moving the cursor does not close it. Go into it with `<C-w>l`; there `i`, `<C-c>` and `D`
+  work as in the answer window, the `<Plug>(opencode-peek)` key goes back to the code, and
+  `q` closes the panel.
+- It lives in one tab page; toggling it in another tab page moves it there. Quitting the
+  last code window (`:q`) closes it too.
+
+Set `ui.layout = 'panel'` to always use the panel: asking a question opens it.
+
+```lua
+vim.keymap.set('n', '<leader>op', '<Plug>(opencode-peek-panel)')
+```
+
 From Lua:
 
 ```lua
 local peek = require('opencode-peek')
 peek.peek()                                         -- open the question on this line, or ask one
-peek.ask()                                          -- always ask a new question
+peek.ask()                                          -- ask a new question
 peek.ask({ question = 'Why is this nil?' })
 peek.ask({ range = { 10, 20 }, question = 'What does this do?' })
 peek.open()                                         -- open the question on this line; false if none
-peek.close()                                        -- close the answer window
+peek.close()                                        -- close the answer window and the panel
+peek.toggle_panel()                                 -- open or close the side panel
 peek.clear()                                        -- remove all questions in the current buffer
 ```
 
@@ -110,6 +137,8 @@ require('opencode-peek').setup({
     max_width = 80,
     max_height = 20,
     input_width = 60,
+    layout = 'float',    -- 'float' under the line, or 'panel' to always use the side panel
+    panel_width = 0.3,   -- side panel width: a fraction of the screen below 1, else columns
   },
 })
 ```

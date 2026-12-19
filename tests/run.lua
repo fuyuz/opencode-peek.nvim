@@ -21,7 +21,7 @@ local function test(name, fn)
       require('opencode-peek').clear(code_buf)
     end
   end)
-  vim.cmd('silent! only | enew!')
+  vim.cmd('silent! tabonly | silent! only | enew!')
   vim.env.FAKE_MODE = nil
   require('opencode-peek').setup({ cmd = fake, timeout_ms = 5000 })
   local ok, err = xpcall(fn, debug.traceback)
@@ -481,6 +481,223 @@ test('deleting the line hides its question, undo brings it back', function()
   vim.cmd('silent undo')
   vim.api.nvim_win_set_cursor(0, { 2, 0 })
   eq(true, require('opencode-peek').open())
+end)
+
+-- side panel ---------------------------------------------------------------
+
+local function panel_win()
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_win_get_config(w).relative == '' and vim.bo[vim.api.nvim_win_get_buf(w)].filetype == 'opencode-peek' then
+      return w
+    end
+  end
+end
+
+local function panel_text()
+  local w = panel_win()
+  return w and table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false), '\n') or ''
+end
+
+test('setup validates layout and panel_width', function()
+  local config = require('opencode-peek.config')
+  for _, ui in ipairs({ { layout = 'side' }, { panel_width = 0 }, { panel_width = 1.5 }, { panel_width = -1 } }) do
+    local ok, err = pcall(config.setup, { ui = ui })
+    eq(false, ok, vim.inspect(ui))
+    contains(err, next(ui))
+  end
+  config.setup({ ui = { panel_width = 40 } })
+  config.setup({ ui = { panel_width = 0.25 } })
+end)
+
+test(':OpencodePeekPanel toggles a 30% panel at the right without taking focus', function()
+  set_buffer({ 'a' })
+  local code_win = vim.api.nvim_get_current_win()
+  vim.cmd('OpencodePeekPanel')
+  local w = panel_win()
+  assert(w, 'panel is open')
+  eq(code_win, vim.api.nvim_get_current_win())
+  eq(math.floor(vim.o.columns * 0.3 + 0.5), vim.api.nvim_win_get_width(w))
+  eq(vim.o.columns, vim.fn.win_screenpos(w)[2] + vim.api.nvim_win_get_width(w) - 1)
+  contains(panel_text(), 'No question here')
+  vim.cmd('OpencodePeekPanel')
+  eq(nil, panel_win())
+end)
+
+test('panel_width accepts columns', function()
+  require('opencode-peek').setup({ cmd = fake, ui = { panel_width = 33 } })
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeekPanel')
+  eq(33, vim.api.nvim_win_get_width(panel_win()))
+end)
+
+test("layout = 'panel' shows the answer in the panel and keeps the focus", function()
+  require('opencode-peek').setup({ cmd = fake, timeout_ms = 5000, ui = { layout = 'panel' } })
+  set_buffer({ 'a', 'b' })
+  local code_win = vim.api.nvim_get_current_win()
+  vim.cmd('OpencodePeek what is a')
+  assert(panel_win(), 'panel opened on ask')
+  eq(code_win, vim.api.nvim_get_current_win())
+  wait_for(function()
+    return panel_text():find('Line two.', 1, true) ~= nil
+  end, 'answer in the panel')
+  contains(panel_text(), '**Q:** what is a')
+  vim.cmd('normal! j') -- moving does not close the panel
+  assert(panel_win(), 'panel stays open')
+  -- No float pops up next to the panel.
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    eq('', vim.api.nvim_win_get_config(w).relative)
+  end
+end)
+
+test('the panel follows the cursor to other questions and keeps the last one elsewhere', function()
+  set_buffer({ 'a', 'b', 'c' })
+  vim.cmd('OpencodePeek first')
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  vim.cmd('OpencodePeek second')
+  wait_marker(3, '✓')
+  wait_marker(1, '✓')
+  vim.cmd('OpencodePeekPanel')
+  contains(panel_text(), '**Q:** second')
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_exec_autocmds('CursorMoved', {})
+  contains(panel_text(), '**Q:** first')
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_exec_autocmds('CursorMoved', {})
+  contains(panel_text(), '**Q:** first')
+end)
+
+test('with the panel open, the key asks on any line; in the panel it goes back to the code', function()
+  set_buffer({ 'a' })
+  local code_win = vim.api.nvim_get_current_win()
+  vim.cmd('OpencodePeek q1')
+  wait_marker(1, '✓')
+  vim.cmd('OpencodePeekPanel')
+  vim.cmd('OpencodePeek') -- on the line that has a question
+  eq('Ask opencode', vim.trim(vim.api.nvim_win_get_config(0).title[1][1]))
+  vim.cmd('stopinsert | close')
+  vim.api.nvim_set_current_win(code_win)
+  vim.api.nvim_set_current_win(panel_win())
+  vim.cmd('OpencodePeek')
+  eq(code_win, vim.api.nvim_get_current_win())
+  assert(panel_win(), 'panel stays open')
+end)
+
+test('open() focuses the panel; q closes it, D empties it', function()
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeek q1')
+  wait_marker(1, '✓')
+  vim.cmd('OpencodePeekPanel')
+  eq(true, require('opencode-peek').open())
+  eq(panel_win(), vim.api.nvim_get_current_win())
+  vim.fn.maparg('D', 'n', false, true).callback()
+  contains(panel_text(), 'No question here')
+  eq({}, markers())
+  vim.fn.maparg('q', 'n', false, true).callback()
+  eq(nil, panel_win())
+end)
+
+test('a follow-up from the panel continues the session', function()
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeek q1')
+  wait_marker(1, '✓')
+  vim.cmd('OpencodePeekPanel')
+  require('opencode-peek').open()
+  vim.fn.maparg('i', 'n', false, true).callback()
+  vim.api.nvim_set_current_line('q2')
+  vim.cmd('stopinsert')
+  vim.fn.maparg('<CR>', 'n', false, true).callback()
+  wait_for(function()
+    return select(2, panel_text():gsub('Line two%.', '')) == 2
+  end, 'second answer in the panel')
+  contains(panel_text(), '**Q:** q2')
+  contains(table.concat(read_args(), ' '), '--session ses_fake')
+end)
+
+test(':q in the panel closes it cleanly; it can be opened again', function()
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeekPanel')
+  vim.api.nvim_set_current_win(panel_win())
+  vim.cmd('quit')
+  eq(nil, panel_win())
+  vim.cmd('OpencodePeekPanel')
+  assert(panel_win(), 'panel reopened')
+end)
+
+local function count_panels()
+  local n = 0
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+      if vim.bo[vim.api.nvim_win_get_buf(w)].filetype == 'opencode-peek' then
+        n = n + 1
+      end
+    end
+  end
+  return n
+end
+
+test('closing the code window does not leave the panel alone', function()
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeekPanel')
+  vim.cmd('close')
+  vim.wait(50)
+  eq(1, #vim.api.nvim_list_wins())
+  eq(0, count_panels())
+  eq(false, vim.wo.winfixbuf)
+  eq(false, vim.wo.winfixwidth)
+  eq('', vim.wo.winbar)
+  vim.cmd('OpencodePeekPanel')
+  eq(1, count_panels())
+end)
+
+test(':only in the panel leaves an ordinary window', function()
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeekPanel')
+  vim.api.nvim_set_current_win(panel_win())
+  vim.cmd('only')
+  vim.wait(50)
+  eq(0, count_panels())
+  vim.cmd('enew') -- no E1513 (winfixbuf)
+end)
+
+test(':q in the last code window closes the panel first', function()
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeekPanel')
+  vim.api.nvim_exec_autocmds('QuitPre', {})
+  eq(0, count_panels())
+  eq(1, #vim.api.nvim_list_wins())
+end)
+
+test('the panel belongs to one tab page', function()
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeekPanel')
+  vim.cmd('tabnew')
+  set_buffer({ 'b' })
+  local tab2 = vim.api.nvim_get_current_tabpage()
+  -- Asking in another tab page uses the float, not the hidden panel.
+  vim.cmd('OpencodePeek q')
+  wait_marker(1, '✓')
+  eq(true, require('opencode-peek').open())
+  eq(tab2, vim.api.nvim_get_current_tabpage())
+  assert(vim.api.nvim_win_get_config(0).relative ~= '', 'opened in a float')
+  -- Closing the float with the key leaves the panel in the other tab page alone.
+  vim.cmd('OpencodePeek')
+  eq('', vim.api.nvim_win_get_config(0).relative)
+  eq(1, count_panels())
+  -- Toggling moves the panel here.
+  vim.cmd('OpencodePeekPanel')
+  eq(1, count_panels())
+  assert(panel_win(), 'panel in this tab page')
+  contains(panel_text(), '**Q:** q')
+  vim.cmd('tabonly')
+end)
+
+test('a panel closed without autocommands is forgotten', function()
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeekPanel')
+  vim.api.nvim_set_current_win(panel_win())
+  vim.cmd('noautocmd quit')
+  vim.cmd('OpencodePeekPanel')
+  eq(1, count_panels())
 end)
 
 io.write(('\n%d tests, %d failures\n'):format(count, failures))

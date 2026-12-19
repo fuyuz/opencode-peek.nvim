@@ -5,6 +5,8 @@ local M = {}
 ---@field max_width integer Maximum width of the answer window.
 ---@field max_height integer Maximum height of the answer window.
 ---@field input_width integer Width of the question input window.
+---@field layout 'float'|'panel' Where answers are shown: a float under the line, or a side panel.
+---@field panel_width number Width of the side panel: a fraction of the screen below 1, else columns.
 
 ---@class opencode_peek.Config
 ---@field cmd string Path to the opencode executable.
@@ -30,6 +32,8 @@ M.defaults = {
     max_width = 80,
     max_height = 20,
     input_width = 60,
+    layout = 'float',
+    panel_width = 0.3,
   },
 }
 
@@ -69,6 +73,12 @@ local function validate(opts)
   check(is_pos_int(opts.ui.max_width), '`ui.max_width` must be a positive integer')
   check(is_pos_int(opts.ui.max_height), '`ui.max_height` must be a positive integer')
   check(is_pos_int(opts.ui.input_width), '`ui.input_width` must be a positive integer')
+  check(opts.ui.layout == 'float' or opts.ui.layout == 'panel', "`ui.layout` must be 'float' or 'panel'")
+  local pw = opts.ui.panel_width
+  check(
+    type(pw) == 'number' and pw > 0 and (pw < 1 or is_int(pw)),
+    '`ui.panel_width` must be a fraction between 0 and 1, or a positive integer'
+  )
 end
 
 ---@param opts? table

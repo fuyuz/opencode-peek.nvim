@@ -22,6 +22,10 @@ vim.api.nvim_create_user_command('OpencodePeekClear', function()
   require('opencode-peek').clear()
 end, { desc = 'Remove all opencode questions in the current buffer' })
 
+vim.api.nvim_create_user_command('OpencodePeekPanel', function()
+  require('opencode-peek').toggle_panel()
+end, { desc = 'Toggle the opencode side panel' })
+
 vim.keymap.set('n', '<Plug>(opencode-peek)', '<Cmd>OpencodePeek<CR>', {
   desc = 'Open the answer on the cursor line, or ask opencode about the code',
 })
@@ -29,4 +33,7 @@ vim.keymap.set('n', '<Plug>(opencode-peek)', '<Cmd>OpencodePeek<CR>', {
 vim.keymap.set('x', '<Plug>(opencode-peek)', ':OpencodePeek<CR>', {
   silent = true,
   desc = 'Ask opencode about the selected lines',
+})
+vim.keymap.set('n', '<Plug>(opencode-peek-panel)', '<Cmd>OpencodePeekPanel<CR>', {
+  desc = 'Toggle the opencode side panel',
 })

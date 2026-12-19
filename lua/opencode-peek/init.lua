@@ -1,7 +1,8 @@
 ---Ask opencode about code, inline.
 ---
 ---Each question starts a thread, anchored to a line by an extmark. The thread shows
----one virtual line under that line; opening it shows the whole conversation in a float.
+---one virtual line under that line; opening it shows the whole conversation in a float,
+---or in the side panel, which shows the thread of the line the cursor is on.
 local M = {}
 
 local api = vim.api
@@ -25,6 +26,35 @@ local marker_ns = api.nvim_create_namespace('opencode-peek-marker')
 
 ---@type table<integer, table<integer, opencode_peek.Thread>> buffer -> extmark id -> thread
 local threads = {}
+
+---The side panel, while it is open.
+---@type { view: opencode_peek.View, thread?: opencode_peek.Thread }?
+local panel
+
+---The thread asked or opened last; the panel shows it when the cursor is on no question.
+---@type opencode_peek.Thread?
+local recent
+
+local empty_panel_text = 'No question here. Move to a line with an opencode question.'
+
+---The panel, if its window still exists. Forgets it otherwise (closed with `:noautocmd`).
+---@return { view: opencode_peek.View, thread?: opencode_peek.Thread }?
+local function live_panel()
+  if panel and not panel.view:is_open() then
+    pcall(api.nvim_del_augroup_by_id, panel.view.augroup)
+    panel = nil
+  end
+  return panel
+end
+
+---The panel, if it is open in the current tab page.
+---@return { view: opencode_peek.View, thread?: opencode_peek.Thread }?
+local function panel_here()
+  local p = live_panel()
+  if p and api.nvim_win_get_tabpage(p.view.win) == api.nvim_get_current_tabpage() then
+    return p
+  end
+end
 
 ---Overrides the default configuration. Calling it is optional.
 ---@param opts? opencode_peek.Config
@@ -102,12 +132,27 @@ local function render(thread, scroll_to_last)
     return
   end
   update_marker(thread)
+  local opts = { frame = thread.frame, progress = thread.progress, scroll_to_last = scroll_to_last }
   if thread.view then
-    thread.view:render(thread.entries, {
-      frame = thread.frame,
-      progress = thread.progress,
-      scroll_to_last = scroll_to_last,
-    })
+    thread.view:render(thread.entries, opts)
+  end
+  if panel and panel.thread == thread then
+    panel.view:render(thread.entries, opts)
+  end
+end
+
+---Shows `thread` in the side panel, or the empty text without one.
+---@param thread? opencode_peek.Thread
+local function show_in_panel(thread)
+  if not panel then
+    return
+  end
+  panel.thread = thread
+  if thread then
+    recent = thread
+    render(thread, true)
+  else
+    panel.view:render_empty(empty_panel_text)
   end
 end
 
@@ -128,7 +173,7 @@ local open_view, maybe_auto_open
 maybe_auto_open = function(thread)
   local watch = thread.watch
   thread.watch = nil
-  if not watch or not require('opencode-peek.config').options.auto_open or thread.deleted then
+  if not watch or panel_here() or not require('opencode-peek.config').options.auto_open or thread.deleted then
     return
   end
   if api.nvim_get_current_win() ~= watch.win or api.nvim_get_current_buf() ~= thread.buf then
@@ -205,6 +250,14 @@ local function close_view(thread)
   end
 end
 
+local function close_floats()
+  for _, by_mark in pairs(threads) do
+    for _, t in pairs(by_mark) do
+      close_view(t)
+    end
+  end
+end
+
 ---@param thread opencode_peek.Thread
 local function delete(thread)
   if thread.deleted then
@@ -217,6 +270,12 @@ local function delete(thread)
     thread.handle = nil
   end
   close_view(thread)
+  if panel and panel.thread == thread then
+    show_in_panel(nil)
+  end
+  if recent == thread then
+    recent = nil
+  end
   if api.nvim_buf_is_valid(thread.buf) then
     pcall(api.nvim_buf_del_extmark, thread.buf, marker_ns, thread.mark)
   end
@@ -231,7 +290,7 @@ local function ask_more(thread)
     vim.notify('opencode-peek: still waiting for the answer', vim.log.levels.WARN)
     return
   end
-  local view = thread.view
+  local view = thread.view or (panel and panel.thread == thread and panel.view)
   if not view then
     return
   end
@@ -265,7 +324,7 @@ open_view = function(thread, enter)
     end
     return
   end
-  M.close()
+  close_floats()
   local row = row_of(thread)
   if not row then
     return
@@ -289,6 +348,7 @@ open_view = function(thread, enter)
   }, enter)
   view.augroup = api.nvim_create_augroup('opencode-peek-view-' .. view.win, { clear = true })
   thread.view = view
+  recent = thread
   render(thread, true)
 
   local function close_later()
@@ -314,6 +374,7 @@ open_view = function(thread, enter)
       if thread.view == view then
         thread.view = nil
       end
+      pcall(api.nvim_del_augroup_by_id, view.augroup)
     end,
   })
 end
@@ -364,6 +425,173 @@ local function new_thread(ctx)
   return thread
 end
 
+---@return opencode_peek.Thread?
+local function thread_at_cursor()
+  return thread_at(api.nvim_get_current_buf(), api.nvim_win_get_cursor(0)[1] - 1)
+end
+
+---True when `win` is the only window of its tab page that is not floating.
+---@param win integer
+---@return boolean
+local function alone_in_tab(win)
+  for _, w in ipairs(api.nvim_tabpage_list_wins(api.nvim_win_get_tabpage(win))) do
+    if w ~= win and api.nvim_win_get_config(w).relative == '' then
+      return false
+    end
+  end
+  return true
+end
+
+local function close_panel()
+  local p = panel
+  panel = nil
+  if not p then
+    return
+  end
+  pcall(api.nvim_del_augroup_by_id, p.view.augroup)
+  if not p.view:is_open() then
+    return
+  end
+  if alone_in_tab(p.view.win) then
+    -- The last window may not be closable: keep the window, as an empty one.
+    require('opencode-peek.ui').release_panel(p.view)
+  else
+    p.view:close()
+  end
+end
+
+---Opens the side panel in the current tab page (moving it from another one), showing
+---the thread on the cursor line, or the last one.
+---@param enter boolean Focus the panel.
+local function open_panel(enter)
+  if live_panel() and not panel_here() then
+    close_panel()
+  end
+  if panel then
+    if enter then
+      api.nvim_set_current_win(panel.view.win)
+    end
+    return
+  end
+  close_floats()
+  local initial = thread_at_cursor() or (recent and not recent.deleted and recent or nil)
+  local function shown()
+    return panel and panel.thread
+  end
+  local view = require('opencode-peek.ui').open_panel({
+    close = function()
+      if panel and api.nvim_get_current_win() == panel.view.win then
+        close_panel()
+      else
+        -- A copy of the panel the plugin no longer tracks (e.g. after <C-w>T).
+        pcall(api.nvim_win_close, 0, false)
+      end
+    end,
+    ask = function()
+      if shown() then
+        ask_more(shown())
+      end
+    end,
+    cancel = function()
+      local t = shown()
+      if t and t.handle then
+        t.handle.cancel()
+      end
+    end,
+    delete = function()
+      if shown() then
+        delete(shown())
+      end
+    end,
+  }, enter)
+  view.augroup = api.nvim_create_augroup('opencode-peek-panel', { clear = true })
+  panel = { view = view }
+  show_in_panel(initial)
+
+  -- Follow the cursor: show the question of the line it is on, keep the last one elsewhere.
+  api.nvim_create_autocmd({ 'CursorMoved', 'BufEnter' }, {
+    group = view.augroup,
+    callback = function()
+      local p = panel_here()
+      if not p or in_view() then
+        return
+      end
+      local t = thread_at_cursor()
+      if t and t ~= p.thread then
+        show_in_panel(t)
+      end
+    end,
+  })
+  api.nvim_create_autocmd('VimResized', {
+    group = view.augroup,
+    callback = function()
+      if live_panel() then
+        api.nvim_win_set_width(panel.view.win, require('opencode-peek.ui').panel_width())
+      end
+    end,
+  })
+  -- `:q` in the last code window: close the panel too, so that Nvim (or the tab page) quits.
+  api.nvim_create_autocmd('QuitPre', {
+    group = view.augroup,
+    callback = function()
+      local p = panel_here()
+      local win = api.nvim_get_current_win()
+      if not p or win == p.view.win or api.nvim_win_get_config(win).relative ~= '' then
+        return
+      end
+      for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+        if w ~= win and w ~= p.view.win and api.nvim_win_get_config(w).relative == '' then
+          return
+        end
+      end
+      close_panel()
+    end,
+  })
+  api.nvim_create_autocmd('WinClosed', {
+    group = view.augroup,
+    callback = function(ev)
+      if tonumber(ev.match) == view.win then
+        if panel and panel.view == view then
+          panel = nil
+          pcall(api.nvim_del_augroup_by_id, view.augroup)
+        end
+        return
+      end
+      -- Another window closed (`:close`, `:bdelete`, `:only` in the panel): do not leave
+      -- the panel as the only window.
+      vim.schedule(function()
+        if live_panel() and panel.view == view and alone_in_tab(view.win) then
+          close_panel()
+        end
+      end)
+    end,
+  })
+end
+
+---True when answers go to the side panel: it is open in this tab page, or `ui.layout`
+---is 'panel'.
+---@return boolean
+local function use_panel()
+  return panel_here() ~= nil or require('opencode-peek.config').options.ui.layout == 'panel'
+end
+
+---Leaves the conversation window: the panel goes back to the code, a float closes.
+local function leave_view()
+  local p = panel_here()
+  if not (p and api.nvim_get_current_win() == p.view.win) then
+    return close_floats()
+  end
+  vim.cmd('silent! wincmd p')
+  if api.nvim_get_current_win() ~= p.view.win then
+    return
+  end
+  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
+    if w ~= p.view.win and api.nvim_win_get_config(w).relative == '' then
+      return api.nvim_set_current_win(w)
+    end
+  end
+end
+
 ---Asks a new question about the code under the cursor, or about `range`.
 ---The answer is kept under that line; see |opencode-peek.open()|.
 ---Without `question`, an input window asks for one.
@@ -371,7 +599,7 @@ end
 function M.ask(opts)
   opts = opts or {}
   if in_view() then
-    return M.close()
+    return leave_view()
   end
   local config = require('opencode-peek.config').options
   local ctx = require('opencode-peek.context').collect({
@@ -383,10 +611,14 @@ function M.ask(opts)
     if not thread then
       return
     end
-    if api.nvim_get_current_buf() == ctx.bufnr then
+    send(thread, question, require('opencode-peek.context').build_prompt(ctx, question))
+    recent = thread
+    if use_panel() then
+      open_panel(false)
+      show_in_panel(thread)
+    elseif api.nvim_get_current_buf() == ctx.bufnr then
       thread.watch = { win = api.nvim_get_current_win(), cursor = api.nvim_win_get_cursor(0) }
     end
-    send(thread, question, require('opencode-peek.context').build_prompt(ctx, question))
   end
   if opts.question and vim.trim(opts.question) ~= '' then
     start(vim.trim(opts.question))
@@ -396,33 +628,47 @@ function M.ask(opts)
 end
 
 ---Opens and focuses the conversation on the cursor line, if there is one.
+---It opens in the side panel when that is open or `ui.layout` is 'panel'.
 ---@return boolean opened
 function M.open()
-  local thread = thread_at(api.nvim_get_current_buf(), api.nvim_win_get_cursor(0)[1] - 1)
+  local thread = thread_at_cursor()
   if not thread then
     return false
   end
-  open_view(thread, true)
+  if use_panel() then
+    open_panel(true)
+    show_in_panel(thread)
+  else
+    open_view(thread, true)
+  end
   return true
 end
 
 ---Opens the conversation on the cursor line, or asks a new question when there is none.
----Inside the conversation window, closes it.
+---While the side panel is open, it shows the cursor line already, so this always asks.
+---Inside a float, closes it; inside the panel, goes back to the code.
 function M.peek()
   if in_view() then
-    return M.close()
+    return leave_view()
   end
-  if not M.open() then
+  if panel_here() or not M.open() then
     M.ask()
   end
 end
 
----Closes any open conversation window. Questions and answers are kept.
+---Closes any open conversation window, the side panel included. Questions and answers are kept.
 function M.close()
-  for _, by_mark in pairs(threads) do
-    for _, t in pairs(by_mark) do
-      close_view(t)
-    end
+  close_floats()
+  close_panel()
+end
+
+---Opens the side panel without focusing it, or closes it when it is open.
+---The panel is in one tab page at a time; in another one, this moves it there.
+function M.toggle_panel()
+  if panel_here() then
+    close_panel()
+  else
+    open_panel(false)
   end
 end
 

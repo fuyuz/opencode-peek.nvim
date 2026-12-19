@@ -1,4 +1,4 @@
----Floating windows: the question input and the answer view.
+---Windows: the question input, the answer float and the side panel.
 local M = {}
 
 local ns = vim.api.nvim_create_namespace('opencode-peek')
@@ -106,14 +106,57 @@ end
 ---@class opencode_peek.View
 ---@field buf integer
 ---@field win integer
----@field source_win integer
+---@field kind 'float'|'panel'
 ---@field augroup? integer Autocommands that close the window; owned by the caller.
 local View = {}
 View.__index = View
 
-local footer = ' q close · i ask more · <C-c> cancel · D delete '
+local hints = 'q close · i ask more · <C-c> cancel · D delete'
+local footer = ' ' .. hints .. ' '
 
 local spinner_frames = { '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏' }
+
+---Sets window options for the current buffer of `win` only, so that another buffer
+---shown in the window later gets the usual values back.
+---@param win integer
+---@param opts table<string, any>
+local function set_local(win, opts)
+  for name, value in pairs(opts) do
+    api.nvim_set_option_value(name, value, { win = win, scope = 'local' })
+  end
+end
+
+---@param buf integer
+---@param win integer
+---@param keys { close: fun(), ask: fun(), cancel: fun(), delete: fun() }
+---@param esc_closes boolean
+local function setup_window(buf, win, keys, esc_closes)
+  set_local(win, { wrap = true, linebreak = true, breakindent = true, conceallevel = 2, concealcursor = 'n' })
+
+  map(buf, 'n', 'q', keys.close, 'Close')
+  if esc_closes then
+    map(buf, 'n', '<Esc>', keys.close, 'Close')
+  end
+  map(buf, 'n', 'i', keys.ask, 'Ask a follow-up question')
+  map(buf, 'n', '<C-c>', keys.cancel, 'Cancel the running request')
+  map(buf, 'n', 'D', keys.delete, 'Delete this question and its answer')
+
+  -- So that a user's FileType autocommand that starts Tree-sitter picks markdown too.
+  vim.treesitter.language.register('markdown', M.filetype)
+  if not pcall(vim.treesitter.start, buf, 'markdown') then
+    vim.bo[buf].syntax = 'markdown'
+  end
+  -- Set the filetype last, so FileType autocommands of the user win. |lua-plugin-filetype|
+  vim.bo[buf].filetype = M.filetype
+end
+
+---@return integer
+local function new_buf()
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].modifiable = false
+  return buf
+end
 
 ---Opens the answer window below `anchor_line` of `source_win`.
 ---@param source_win integer
@@ -122,10 +165,7 @@ local spinner_frames = { '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧',
 ---@param enter boolean Focus the window.
 ---@return opencode_peek.View
 function M.open_view(source_win, anchor_line, keys, enter)
-  local buf = api.nvim_create_buf(false, true)
-  vim.bo[buf].bufhidden = 'wipe'
-  vim.bo[buf].modifiable = false
-
+  local buf = new_buf()
   local win = api.nvim_open_win(buf, enter, {
     relative = 'win',
     win = source_win,
@@ -142,27 +182,54 @@ function M.open_view(source_win, anchor_line, keys, enter)
     footer_pos = 'right',
     zindex = 50,
   })
-  vim.wo[win].wrap = true
-  vim.wo[win].linebreak = true
-  vim.wo[win].breakindent = true
-  vim.wo[win].conceallevel = 2
-  vim.wo[win].concealcursor = 'n'
+  setup_window(buf, win, keys, true)
+  return setmetatable({ buf = buf, win = win, kind = 'float' }, View)
+end
 
-  map(buf, 'n', 'q', keys.close, 'Close')
-  map(buf, 'n', '<Esc>', keys.close, 'Close')
-  map(buf, 'n', 'i', keys.ask, 'Ask a follow-up question')
-  map(buf, 'n', '<C-c>', keys.cancel, 'Cancel the running request')
-  map(buf, 'n', 'D', keys.delete, 'Delete this question and its answer')
-
-  -- So that a user's FileType autocommand that starts Tree-sitter picks markdown too.
-  vim.treesitter.language.register('markdown', M.filetype)
-  if not pcall(vim.treesitter.start, buf, 'markdown') then
-    vim.bo[buf].syntax = 'markdown'
+---Width of the side panel in columns, from `ui.panel_width`.
+---@return integer
+function M.panel_width()
+  local w = ui_opts().panel_width
+  if w < 1 then
+    w = math.floor(vim.o.columns * w + 0.5)
   end
-  -- Set the filetype last, so FileType autocommands of the user win. |lua-plugin-filetype|
-  vim.bo[buf].filetype = M.filetype
+  return math.max(10, math.min(w, vim.o.columns - 10))
+end
 
-  return setmetatable({ buf = buf, win = win, source_win = source_win }, View)
+---Opens the side panel at the right edge of the screen.
+---@param keys { close: fun(), ask: fun(), cancel: fun(), delete: fun() }
+---@param enter boolean Focus the window.
+---@return opencode_peek.View
+function M.open_panel(keys, enter)
+  local buf = new_buf()
+  local win = api.nvim_open_win(buf, enter, { split = 'right', win = -1, width = M.panel_width() })
+  set_local(win, {
+    number = false,
+    relativenumber = false,
+    signcolumn = 'no',
+    foldcolumn = '0',
+    statuscolumn = '',
+    colorcolumn = '',
+    cursorline = false,
+    list = false,
+    spell = false,
+    foldenable = false,
+    winfixwidth = true,
+    winfixbuf = true,
+    -- Cut from the right when the panel is narrow, keeping the most used keys.
+    winbar = ' i ask · D del · q close · <C-c> cancel%<',
+    statusline = ' opencode',
+  })
+  setup_window(buf, win, keys, false)
+  return setmetatable({ buf = buf, win = win, kind = 'panel' }, View)
+end
+
+---Turns the panel window into an ordinary window with an empty buffer. For when it
+---cannot be closed, because it is the last window.
+---@param view opencode_peek.View
+function M.release_panel(view)
+  set_local(view.win, { winfixbuf = false, winfixwidth = false })
+  api.nvim_win_set_buf(view.win, api.nvim_create_buf(true, false))
 end
 
 ---@return boolean
@@ -246,8 +313,10 @@ function View:render(entries, opts)
     api.nvim_buf_set_extmark(self.buf, ns, h[1], 0, { line_hl_group = h[2] })
   end
 
-  local width, height = size_for(lines)
-  api.nvim_win_set_config(self.win, { width = width, height = height })
+  if self.kind == 'float' then
+    local width, height = size_for(lines)
+    api.nvim_win_set_config(self.win, { width = width, height = height })
+  end
 
   if opts.scroll_to_last and #questions > 0 then
     local row = questions[#questions] + 1
@@ -256,6 +325,19 @@ function View:render(entries, opts)
       vim.cmd('normal! zt')
     end)
   end
+end
+
+---Shows `text` instead of a conversation.
+---@param text string
+function View:render_empty(text)
+  if not self:is_open() then
+    return
+  end
+  vim.bo[self.buf].modifiable = true
+  api.nvim_buf_set_lines(self.buf, 0, -1, false, { text })
+  vim.bo[self.buf].modifiable = false
+  api.nvim_buf_clear_namespace(self.buf, ns, 0, -1)
+  api.nvim_buf_set_extmark(self.buf, ns, 0, 0, { line_hl_group = 'Comment' })
 end
 
 M.View = View
