@@ -11,6 +11,7 @@ local M = {}
 ---@field agent string opencode agent used to answer.
 ---@field model? string Model in `provider/model` form. `nil` uses opencode's default.
 ---@field context_lines integer Lines sent above and below the cursor when nothing is selected.
+---@field auto_open boolean Show the answer when it arrives if the cursor has not moved.
 ---@field timeout_ms integer Kill the opencode process after this many milliseconds.
 ---@field extra_args string[] Extra arguments passed to `opencode run`.
 ---@field ui opencode_peek.UiConfig
@@ -21,6 +22,7 @@ M.defaults = {
   agent = 'plan',
   model = nil,
   context_lines = 20,
+  auto_open = true,
   timeout_ms = 120000,
   extra_args = {},
   ui = {
@@ -42,16 +44,21 @@ local function check(ok, msg)
   end
 end
 
+local function is_int(v)
+  return type(v) == 'number' and math.floor(v) == v
+end
+
 local function is_pos_int(v)
-  return type(v) == 'number' and v > 0 and math.floor(v) == v
+  return is_int(v) and v > 0
 end
 
 ---@param opts opencode_peek.Config
 local function validate(opts)
   check(type(opts.cmd) == 'string' and opts.cmd ~= '', '`cmd` must be a non-empty string')
   check(type(opts.agent) == 'string' and opts.agent ~= '', '`agent` must be a non-empty string')
-  check(opts.model == nil or type(opts.model) == 'string', '`model` must be a string or nil')
-  check(type(opts.context_lines) == 'number' and opts.context_lines >= 0, '`context_lines` must be >= 0')
+  check(opts.model == nil or (type(opts.model) == 'string' and opts.model ~= ''), '`model` must be a non-empty string or nil')
+  check(is_int(opts.context_lines) and opts.context_lines >= 0, '`context_lines` must be an integer >= 0')
+  check(type(opts.auto_open) == 'boolean', '`auto_open` must be a boolean')
   check(is_pos_int(opts.timeout_ms), '`timeout_ms` must be a positive integer')
   check(vim.islist(opts.extra_args), '`extra_args` must be a list of strings')
   for _, a in ipairs(opts.extra_args) do

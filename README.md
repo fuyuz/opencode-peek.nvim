@@ -11,8 +11,10 @@ local function fence_for(lines)
   local longest = 0
 ```
 
-Press the same key on that line to open the question and its answer in a floating window,
-and ask follow-up questions there; they continue the same opencode session.
+If you are still where you asked when the answer arrives, it pops up below the code, like
+an LSP hover: the focus stays in your code and moving the cursor closes it. Press the same
+key on the question's line to open it again and step into it, and ask follow-up questions
+there; they continue the same opencode session.
 
 - Pure Lua, no dependencies
 - Uses opencode's read-only `plan` agent by default, so it answers questions rather than editing files
@@ -20,7 +22,7 @@ and ask follow-up questions there; they continue the same opencode session.
 
 ## Requirements
 
-- Neovim 0.10 or later
+- Neovim 0.11 or later
 - [opencode](https://opencode.ai) 2.x on your `PATH`, logged in to a provider
 
 ## Installation
@@ -48,7 +50,7 @@ vim.keymap.set({ 'n', 'x' }, '<leader>oq', '<Plug>(opencode-peek)')
 
 | Command                    | What it does                                                         |
 | -------------------------- | -------------------------------------------------------------------- |
-| `:OpencodePeek`            | On a line with a question: open it. Otherwise: ask about the lines around the cursor |
+| `:OpencodePeek`            | On a line with a question: open it. Otherwise: ask about the lines around the cursor. In the answer window: close it |
 | `:'<,'>OpencodePeek`       | Ask about the selected lines                                         |
 | `:OpencodePeek {question}` | Ask without the input prompt                                         |
 | `:OpencodePeekClear`       | Remove all questions in the current buffer                           |
@@ -57,8 +59,14 @@ In the question prompt, `<CR>` sends and `<Esc>` cancels.
 
 After you ask, the focus stays in your code. The virtual line under the code shows the
 state of the question: a spinner while opencode works, then `✓` (answered), `✗` (failed)
-or `-` (cancelled). It moves with the code when you edit above it. Questions run in the
-background, so you can ask several in different places at once.
+or `-` (cancelled). It moves with the code when you edit above it, and is hidden while its
+line is deleted (undo brings it back). Questions run in the background, so you can ask
+several in different places at once. Asking again on a line that already has a question
+adds a second one; the newest opens first, and `D` removes it to reach the older one.
+
+When the answer arrives and the cursor has not moved since you asked, the answer pops up
+without taking the focus; moving the cursor or entering Insert mode closes it. Set
+`auto_open = false` to only update the virtual line.
 
 In the answer window, which closes when you leave it:
 
@@ -94,6 +102,7 @@ require('opencode-peek').setup({
   agent = 'plan',        -- opencode agent that answers
   model = nil,           -- 'provider/model'; nil uses opencode's default
   context_lines = 20,    -- lines above and below the cursor sent when nothing is selected
+  auto_open = true,      -- pop up the answer if the cursor has not moved since asking
   timeout_ms = 120000,   -- give up after this long
   extra_args = {},       -- extra arguments for `opencode run`
   ui = {
@@ -112,10 +121,11 @@ Run `:checkhealth opencode-peek` to check that opencode is found and the options
 Each question runs
 
 ```
-opencode run --format json --archived --agent plan [--session <id>] -- <prompt>
+opencode run --format json --archived --agent plan [--session <id>] < prompt
 ```
 
-in the project root (the nearest `.git` directory, or the current directory). The first
+in the project root (the nearest `.git` directory, or the current directory), with the
+prompt on stdin, so large selections are fine. The first
 prompt contains the file path, its filetype, and the numbered lines; follow-up questions
 pass the same `--session`. Sessions are created archived, so they stay out of opencode's
 session list.
@@ -123,6 +133,9 @@ session list.
 The `plan` agent cannot edit files, but it can run shell commands (for example to `grep`
 the project), following your opencode permission settings. To restrict it further, define
 your own agent in opencode's config and set `agent` to its name.
+
+Cancelling (or a timeout, or quitting Nvim) stops the `opencode run` process and anything
+it started. Whether the model stops generating depends on opencode's server.
 
 ## Development
 

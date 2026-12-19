@@ -10,6 +10,7 @@ local marker_ns = api.nvim_create_namespace('opencode-peek-marker')
 ---@class opencode_peek.Thread
 ---@field buf integer
 ---@field mark integer Extmark id in `marker_ns`.
+---@field ctx opencode_peek.Context The code the first question was about.
 ---@field cwd string
 ---@field entries opencode_peek.Entry[]
 ---@field session_id? string
@@ -20,6 +21,7 @@ local marker_ns = api.nvim_create_namespace('opencode-peek-marker')
 ---@field view? opencode_peek.View
 ---@field inputting? boolean True while the follow-up input is open.
 ---@field deleted? boolean
+---@field watch? { win: integer, cursor: integer[] } Where the cursor was when the question was sent.
 
 ---@type table<integer, table<integer, opencode_peek.Thread>> buffer -> extmark id -> thread
 local threads = {}
@@ -30,11 +32,36 @@ function M.setup(opts)
   require('opencode-peek.config').setup(opts)
 end
 
+---True when the current window is a conversation window.
+---@return boolean
+local function in_view()
+  return vim.bo.filetype == require('opencode-peek.ui').filetype
+end
+
 ---@param thread opencode_peek.Thread
----@return integer? row 0-based
+---@return integer? row 0-based; nil when the line was deleted
 local function row_of(thread)
-  local pos = api.nvim_buf_get_extmark_by_id(thread.buf, marker_ns, thread.mark, {})
-  return pos[1]
+  if not api.nvim_buf_is_valid(thread.buf) then
+    return
+  end
+  local pos = api.nvim_buf_get_extmark_by_id(thread.buf, marker_ns, thread.mark, { details = true })
+  if pos[1] and not (pos[3] and pos[3].invalid) then
+    return pos[1]
+  end
+end
+
+---Display width of the indentation of a line.
+---@param buf integer
+---@param row integer 0-based
+---@return integer
+local function indent_of(buf, row)
+  local line = api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ''
+  local ts = vim.bo[buf].tabstop
+  local width = 0
+  for c in line:match('^%s*'):gmatch('.') do
+    width = c == '\t' and (width + ts - width % ts) or (width + 1)
+  end
+  return width
 end
 
 ---@param thread opencode_peek.Thread
@@ -59,12 +86,12 @@ local function update_marker(thread)
   if #thread.entries > 1 then
     text = text .. (' (+%d)'):format(#thread.entries - 1)
   end
-  local indent = api.nvim_buf_call(thread.buf, function()
-    return vim.fn.indent(row + 1)
-  end)
   api.nvim_buf_set_extmark(thread.buf, marker_ns, row, 0, {
     id = thread.mark,
-    virt_lines = { { { string.rep(' ', indent), '' }, { icon .. ' ', icon_hl }, { text, 'Comment' } } },
+    invalidate = true,
+    virt_lines = {
+      { { string.rep(' ', indent_of(thread.buf, row)), '' }, { icon .. ' ', icon_hl }, { text, 'Comment' } },
+    },
   })
 end
 
@@ -91,6 +118,33 @@ local function stop_timer(thread)
     thread.timer:close()
     thread.timer = nil
   end
+end
+
+local open_view, maybe_auto_open
+
+---Shows the answer without focusing it, when the cursor is still where the question
+---was sent from. Moving the cursor closes it again.
+---@param thread opencode_peek.Thread
+maybe_auto_open = function(thread)
+  local watch = thread.watch
+  thread.watch = nil
+  if not watch or not require('opencode-peek.config').options.auto_open or thread.deleted then
+    return
+  end
+  if api.nvim_get_current_win() ~= watch.win or api.nvim_get_current_buf() ~= thread.buf then
+    return
+  end
+  if api.nvim_get_mode().mode ~= 'n' or not vim.deep_equal(api.nvim_win_get_cursor(0), watch.cursor) then
+    return
+  end
+  for _, by_mark in pairs(threads) do
+    for _, t in pairs(by_mark) do
+      if t.view then
+        return
+      end
+    end
+  end
+  open_view(thread, false)
 end
 
 ---@param thread opencode_peek.Thread
@@ -136,6 +190,7 @@ local function send(thread, question, prompt)
         entry.answer = result.text
       end
       render(thread, true)
+      maybe_auto_open(thread)
     end,
   })
 end
@@ -145,6 +200,7 @@ local function close_view(thread)
   local view = thread.view
   thread.view = nil
   if view then
+    pcall(api.nvim_del_augroup_by_id, view.augroup)
     view:close()
   end
 end
@@ -187,24 +243,34 @@ local function ask_more(thread)
       thread.inputting = false
     end,
   }, function(question)
-    if not thread.deleted then
+    if thread.deleted then
+      return
+    end
+    if thread.session_id then
       send(thread, question, question)
+    else
+      -- The first request never reached opencode: send the code again.
+      send(thread, question, require('opencode-peek.context').build_prompt(thread.ctx, question))
     end
   end)
 end
 
----Shows the conversation of `thread` in a float below its line, and focuses it.
+---Shows the conversation of `thread` in a float below its line.
 ---@param thread opencode_peek.Thread
-local function open_view(thread)
-  for _, by_mark in pairs(threads) do
-    for _, t in pairs(by_mark) do
-      close_view(t)
+---@param enter boolean Focus the float.
+open_view = function(thread, enter)
+  if thread.view and thread.view:is_open() then
+    if enter then
+      api.nvim_set_current_win(thread.view.win)
     end
+    return
   end
+  M.close()
   local row = row_of(thread)
   if not row then
     return
   end
+  local source_buf = api.nvim_get_current_buf()
   local view = require('opencode-peek.ui').open_view(api.nvim_get_current_win(), row + 1, {
     close = function()
       close_view(thread)
@@ -220,22 +286,28 @@ local function open_view(thread)
     delete = function()
       delete(thread)
     end,
-  })
+  }, enter)
+  view.augroup = api.nvim_create_augroup('opencode-peek-view-' .. view.win, { clear = true })
   thread.view = view
   render(thread, true)
 
+  local function close_later()
+    vim.schedule(function()
+      if thread.view == view and not thread.inputting then
+        close_view(thread)
+      end
+    end)
+  end
   -- The float is a peek: leaving it closes it. The thread and its marker stay.
-  api.nvim_create_autocmd('WinLeave', {
-    buffer = view.buf,
-    callback = function()
-      vim.schedule(function()
-        if thread.view == view and not thread.inputting then
-          close_view(thread)
-        end
-      end)
-    end,
+  api.nvim_create_autocmd('WinLeave', { group = view.augroup, buffer = view.buf, callback = close_later })
+  -- Like a hover: moving in the code closes it.
+  api.nvim_create_autocmd({ 'CursorMoved', 'CursorMovedI', 'InsertEnter', 'BufWinLeave' }, {
+    group = view.augroup,
+    buffer = source_buf,
+    callback = close_later,
   })
   api.nvim_create_autocmd('WinClosed', {
+    group = view.augroup,
     pattern = tostring(view.win),
     once = true,
     callback = function()
@@ -254,22 +326,26 @@ local function thread_at(bufnr, row)
   if not by_mark then
     return
   end
-  local marks = api.nvim_buf_get_extmarks(bufnr, marker_ns, { row, 0 }, { row, -1 }, {})
+  local marks = api.nvim_buf_get_extmarks(bufnr, marker_ns, { row, 0 }, { row, -1 }, { details = true })
   for i = #marks, 1, -1 do
     local thread = by_mark[marks[i][1]]
-    if thread then
+    if thread and not marks[i][4].invalid then
       return thread
     end
   end
 end
 
 ---@param ctx opencode_peek.Context
----@return opencode_peek.Thread
+---@return opencode_peek.Thread?
 local function new_thread(ctx)
   local buf = ctx.bufnr
+  if not api.nvim_buf_is_loaded(buf) then
+    return
+  end
   if not threads[buf] then
     threads[buf] = {}
-    api.nvim_create_autocmd('BufWipeout', {
+    -- Unloading drops the extmarks (and their ids are reused), so the threads go too.
+    api.nvim_create_autocmd('BufUnload', {
       buffer = buf,
       once = true,
       callback = function()
@@ -280,10 +356,10 @@ local function new_thread(ctx)
       end,
     })
   end
-  local anchor = ctx.cursor_line or ctx.end_line
-  local mark = api.nvim_buf_set_extmark(buf, marker_ns, anchor - 1, 0, {})
+  local anchor = math.min(ctx.cursor_line or ctx.end_line, api.nvim_buf_line_count(buf))
+  local mark = api.nvim_buf_set_extmark(buf, marker_ns, anchor - 1, 0, { invalidate = true })
   ---@type opencode_peek.Thread
-  local thread = { buf = buf, mark = mark, cwd = ctx.root, entries = {}, frame = 0 }
+  local thread = { buf = buf, mark = mark, ctx = ctx, cwd = ctx.root, entries = {}, frame = 0 }
   threads[buf][mark] = thread
   return thread
 end
@@ -294,13 +370,23 @@ end
 ---@param opts? { question?: string, range?: { [1]: integer, [2]: integer } }
 function M.ask(opts)
   opts = opts or {}
+  if in_view() then
+    return M.close()
+  end
   local config = require('opencode-peek.config').options
   local ctx = require('opencode-peek.context').collect({
     range = opts.range,
     context_lines = config.context_lines,
   })
   local function start(question)
-    send(new_thread(ctx), question, require('opencode-peek.context').build_prompt(ctx, question))
+    local thread = new_thread(ctx)
+    if not thread then
+      return
+    end
+    if api.nvim_get_current_buf() == ctx.bufnr then
+      thread.watch = { win = api.nvim_get_current_win(), cursor = api.nvim_win_get_cursor(0) }
+    end
+    send(thread, question, require('opencode-peek.context').build_prompt(ctx, question))
   end
   if opts.question and vim.trim(opts.question) ~= '' then
     start(vim.trim(opts.question))
@@ -309,19 +395,23 @@ function M.ask(opts)
   end
 end
 
----Opens the conversation on the cursor line, if there is one.
+---Opens and focuses the conversation on the cursor line, if there is one.
 ---@return boolean opened
 function M.open()
   local thread = thread_at(api.nvim_get_current_buf(), api.nvim_win_get_cursor(0)[1] - 1)
   if not thread then
     return false
   end
-  open_view(thread)
+  open_view(thread, true)
   return true
 end
 
 ---Opens the conversation on the cursor line, or asks a new question when there is none.
+---Inside the conversation window, closes it.
 function M.peek()
+  if in_view() then
+    return M.close()
+  end
   if not M.open() then
     M.ask()
   end

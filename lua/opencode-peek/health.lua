@@ -6,10 +6,10 @@ function M.check()
 
   health.start('opencode-peek')
 
-  if vim.fn.has('nvim-0.10') == 1 then
+  if vim.fn.has('nvim-0.11') == 1 then
     health.ok('Neovim ' .. tostring(vim.version()))
   else
-    health.error('Neovim 0.10 or later is required')
+    health.error('Neovim 0.11 or later is required')
   end
 
   local cmd = config.options.cmd
@@ -20,7 +20,7 @@ function M.check()
       return vim.system({ cmd, '--version' }, { text = true }):wait(5000)
     end)
     if ok and out.code == 0 then
-      health.ok(('%s %s'):format(cmd, vim.trim(out.stdout or '')))
+      health.ok(vim.trim(out.stdout or ''))
     else
       health.warn(('`%s --version` failed'):format(cmd))
     end

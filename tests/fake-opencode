@@ -3,6 +3,11 @@
 if [ -n "$FAKE_ARGS_FILE" ]; then
   printf '%s\n' "$@" > "$FAKE_ARGS_FILE"
 fi
+if [ -n "$FAKE_STDIN_FILE" ]; then
+  cat > "$FAKE_STDIN_FILE"
+else
+  cat > /dev/null
+fi
 
 case "$FAKE_MODE" in
   error)

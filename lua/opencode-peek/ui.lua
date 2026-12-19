@@ -45,16 +45,16 @@ function M.input(opts, on_submit)
 
   local closed = false
   ---@param text? string
-  local function close(text)
+  ---@param go_back boolean Return to the window the input was opened from.
+  local function close(text, go_back)
     if closed then
       return
     end
     closed = true
-    vim.cmd.stopinsert()
     if api.nvim_win_is_valid(win) then
       api.nvim_win_close(win, true)
     end
-    if api.nvim_win_is_valid(prev) then
+    if go_back and api.nvim_win_is_valid(prev) then
       api.nvim_set_current_win(prev)
     end
     if opts.on_close then
@@ -66,17 +66,33 @@ function M.input(opts, on_submit)
     end
   end
 
+  ---Leaves Insert mode first, so that leaving it does not move the cursor of `prev`.
+  ---@param text? string
+  local function finish(text)
+    if api.nvim_get_mode().mode:sub(1, 1) == 'i' then
+      vim.cmd.stopinsert()
+      vim.schedule(function()
+        close(text, true)
+      end)
+    else
+      close(text, true)
+    end
+  end
+
   map(buf, { 'i', 'n' }, '<CR>', function()
-    close(api.nvim_get_current_line())
+    finish(api.nvim_get_current_line())
   end, 'Send question')
-  map(buf, 'n', '<Esc>', close, 'Cancel')
-  map(buf, 'n', 'q', close, 'Cancel')
-  map(buf, 'i', '<C-c>', close, 'Cancel')
+  map(buf, { 'i', 'n' }, '<Esc>', finish, 'Cancel')
+  map(buf, 'i', '<C-c>', finish, 'Cancel')
+  map(buf, 'n', 'q', finish, 'Cancel')
+  -- Leaving by other means (mouse, <C-w>) cancels and stays where the user went.
   api.nvim_create_autocmd('WinLeave', {
     buffer = buf,
     once = true,
     callback = function()
-      vim.schedule(close)
+      vim.schedule(function()
+        close(nil, false)
+      end)
     end,
   })
 end
@@ -91,22 +107,26 @@ end
 ---@field buf integer
 ---@field win integer
 ---@field source_win integer
+---@field augroup? integer Autocommands that close the window; owned by the caller.
 local View = {}
 View.__index = View
 
+local footer = ' q close · i ask more · <C-c> cancel · D delete '
+
 local spinner_frames = { '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏' }
 
----Opens the answer window below `anchor_line` of `source_win`, and focuses it.
+---Opens the answer window below `anchor_line` of `source_win`.
 ---@param source_win integer
 ---@param anchor_line integer 1-based.
 ---@param keys { close: fun(), ask: fun(), cancel: fun(), delete: fun() }
+---@param enter boolean Focus the window.
 ---@return opencode_peek.View
-function M.open_view(source_win, anchor_line, keys)
+function M.open_view(source_win, anchor_line, keys, enter)
   local buf = api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = 'wipe'
   vim.bo[buf].modifiable = false
 
-  local win = api.nvim_open_win(buf, true, {
+  local win = api.nvim_open_win(buf, enter, {
     relative = 'win',
     win = source_win,
     bufpos = { anchor_line - 1, 0 },
@@ -118,7 +138,7 @@ function M.open_view(source_win, anchor_line, keys)
     border = ui_opts().border,
     title = ' opencode ',
     title_pos = 'left',
-    footer = ' q close · i ask more · <C-c> cancel · D delete ',
+    footer = footer,
     footer_pos = 'right',
     zindex = 50,
   })
@@ -134,12 +154,13 @@ function M.open_view(source_win, anchor_line, keys)
   map(buf, 'n', '<C-c>', keys.cancel, 'Cancel the running request')
   map(buf, 'n', 'D', keys.delete, 'Delete this question and its answer')
 
-  -- Set the filetype last, so FileType autocommands of the user win. |lua-plugin-filetype|
+  -- So that a user's FileType autocommand that starts Tree-sitter picks markdown too.
   vim.treesitter.language.register('markdown', M.filetype)
-  vim.bo[buf].filetype = M.filetype
   if not pcall(vim.treesitter.start, buf, 'markdown') then
     vim.bo[buf].syntax = 'markdown'
   end
+  -- Set the filetype last, so FileType autocommands of the user win. |lua-plugin-filetype|
+  vim.bo[buf].filetype = M.filetype
 
   return setmetatable({ buf = buf, win = win, source_win = source_win }, View)
 end
@@ -159,7 +180,8 @@ end
 ---@return integer width, integer height
 local function size_for(lines)
   local max_width = math.max(20, math.min(ui_opts().max_width, vim.o.columns - 4))
-  local width = 40
+  -- Wide enough for the footer, so the key hints are not cut off.
+  local width = vim.fn.strdisplaywidth(footer) + 1
   for _, l in ipairs(lines) do
     width = math.max(width, vim.fn.strdisplaywidth(l) + 1)
   end

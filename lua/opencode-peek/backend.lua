@@ -6,14 +6,21 @@ local M = {}
 ---@field session_id? string Pass back as `session_id` to continue the conversation.
 
 ---@class opencode_peek.Request
----@field prompt string
+---@field prompt string Sent on stdin, so its size is not limited by the argument list.
 ---@field cwd string
 ---@field session_id? string
 ---@field on_progress? fun(msg: string) Called when opencode uses a tool.
 ---@field on_done fun(err?: string, result?: opencode_peek.Result) Called once, on the main loop.
 
 ---@class opencode_peek.Handle
----@field cancel fun()
+---@field cancel fun(reason?: string)
+
+---Requests that have not finished, so they can be stopped when Nvim exits.
+---@type table<opencode_peek.Handle, true>
+local running = {}
+
+---@type integer?
+local exit_hook
 
 ---@param req opencode_peek.Request
 ---@return string[]
@@ -27,8 +34,6 @@ function M.build_cmd(req)
     vim.list_extend(cmd, { '--session', req.session_id })
   end
   vim.list_extend(cmd, opts.extra_args)
-  -- `--` keeps a question that starts with "-" from being read as a flag.
-  vim.list_extend(cmd, { '--', req.prompt })
   return cmd
 end
 
@@ -47,16 +52,32 @@ local function describe_tool(part)
   return detail ~= '' and (name .. ': ' .. detail) or name
 end
 
+---@param e any The `error` field of an error event.
+---@return string
+local function error_message(e)
+  if type(e) == 'table' then
+    for _, k in ipairs({ 'message', 'type' }) do
+      if type(e[k]) == 'string' and e[k] ~= '' then
+        return e[k]
+      end
+    end
+  elseif type(e) == 'string' and e ~= '' then
+    return e
+  end
+  return 'opencode reported an error'
+end
+
+---@class opencode_peek.Parser
+---@field feed fun(line: string): string? Returns a progress message for tool calls.
+---@field finish fun(): string?, opencode_peek.Result Returns `err, result`.
+
 ---Collects the state of one run from its JSON events.
----`feed` returns a progress message for tool calls; `finish` returns `err, result`.
----@return { feed: fun(line: string): string?, finish: fun(): string?, opencode_peek.Result }
+---@return opencode_peek.Parser
 function M.new_parser()
   local order, texts = {}, {}
   local session_id, err
   local self = {}
 
-  ---@param line string
-  ---@return string? progress
   function self.feed(line)
     if line:match('^%s*$') then
       return
@@ -78,13 +99,10 @@ function M.new_parser()
     elseif ev.type == 'tool_use' then
       return describe_tool(part)
     elseif ev.type == 'error' then
-      local e = ev.error
-      err = type(e) == 'table' and (e.message or e.type) or tostring(e)
+      err = error_message(ev.error)
     end
   end
 
-  ---@return string? err
-  ---@return opencode_peek.Result
   function self.finish()
     local chunks = {}
     for _, id in ipairs(order) do
@@ -106,13 +124,22 @@ function M.ask(req)
   local opts = require('opencode-peek.config').options
   local parser = M.new_parser()
   local pending = ''
-  local cancelled, done = false, false
+  local done = false
+  local proc ---@type vim.SystemObj?
+  local timer ---@type uv.uv_timer_t?
+  local handle = {} ---@type opencode_peek.Handle
 
   local function finish(err, result)
     if done then
       return
     end
     done = true
+    running[handle] = nil
+    if timer then
+      timer:stop()
+      timer:close()
+      timer = nil
+    end
     req.on_done(err, result)
   end
 
@@ -123,10 +150,33 @@ function M.ask(req)
     end
   end
 
-  local ok, proc = pcall(vim.system, M.build_cmd(req), {
+  ---@param reason? string Reported as the error. Defaults to "cancelled".
+  local cancelling = false
+  function handle.cancel(reason)
+    if done or cancelling then
+      return
+    end
+    cancelling = true
+    if proc then
+      -- opencode runs in its own process group (`detach`), so this also stops
+      -- anything it started.
+      if not pcall(vim.uv.kill, -proc.pid, 'sigterm') then
+        pcall(proc.kill, proc, 'sigterm')
+      end
+    end
+    -- Report now rather than when the process exits: a child process that
+    -- survived the signal could keep stdout open for a long time.
+    local err = reason or 'cancelled'
+    vim.schedule(function()
+      finish(err)
+    end)
+  end
+
+  local ok, res = pcall(vim.system, M.build_cmd(req), {
     cwd = req.cwd,
+    stdin = req.prompt,
     text = true,
-    timeout = opts.timeout_ms,
+    detach = true,
     stdout = function(_, data)
       vim.schedule(function()
         if data == nil then
@@ -153,15 +203,16 @@ function M.ask(req)
         feed(pending)
         pending = ''
       end
-      if cancelled then
-        return finish('cancelled')
-      end
       local err, result = parser.finish()
-      if out.code == 124 then
-        err = string.format('timed out after %d ms', opts.timeout_ms)
-      elseif not err and out.code ~= 0 then
+      if not err and (out.code ~= 0 or out.signal ~= 0) then
         local stderr = vim.trim(out.stderr or '')
-        err = stderr ~= '' and stderr or ('opencode exited with code ' .. out.code)
+        if stderr ~= '' then
+          err = stderr
+        elseif out.signal ~= 0 then
+          err = 'opencode was killed by signal ' .. out.signal
+        else
+          err = 'opencode exited with code ' .. out.code
+        end
       elseif not err and result.text == '' then
         err = 'opencode returned no answer'
       end
@@ -171,25 +222,31 @@ function M.ask(req)
 
   if not ok then
     vim.schedule(function()
-      finish('failed to start opencode: ' .. tostring(proc))
+      finish('failed to start opencode: ' .. tostring(res))
     end)
-    return { cancel = function() end }
+    return handle
   end
 
-  return {
-    cancel = function()
-      if done or cancelled then
-        return
-      end
-      cancelled = true
-      pcall(proc.kill, proc, 'sigterm')
-      -- Report now: the exit callback waits for stdout to close, which a child
-      -- process that survived the signal could keep open.
-      vim.schedule(function()
-        finish('cancelled')
-      end)
-    end,
-  }
+  proc = res
+  running[handle] = true
+  if not exit_hook then
+    -- opencode runs detached, so Nvim would not stop it on exit.
+    exit_hook = vim.api.nvim_create_autocmd('VimLeavePre', { callback = M.cancel_all })
+  end
+  timer = vim.uv.new_timer()
+  timer:start(opts.timeout_ms, 0, function()
+    vim.schedule(function()
+      handle.cancel(string.format('timed out after %d ms', opts.timeout_ms))
+    end)
+  end)
+  return handle
+end
+
+---Stops every request that is still running.
+function M.cancel_all()
+  for handle in pairs(running) do
+    handle.cancel()
+  end
 end
 
 return M

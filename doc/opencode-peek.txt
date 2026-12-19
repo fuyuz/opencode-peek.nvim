@@ -1,5 +1,7 @@
 *opencode-peek.txt*  Ask opencode about your code, inline
 
+                                                               *opencode-peek*
+
 ==============================================================================
 CONTENTS                                              *opencode-peek-contents*
 
@@ -19,8 +21,8 @@ Open it to read the answer in a floating window and to ask follow-up
 questions in the same opencode session.
 
 Requirements:
-- Neovim 0.10 or later
-- opencode 2.x on your 'path'
+- Neovim 0.11 or later
+- opencode 2.x on your $PATH
 
 Calling `setup()` is optional. Run |:checkhealth| `opencode-peek` to check
 the installation.
@@ -33,6 +35,7 @@ the installation.
 		Otherwise ask about the lines around the cursor (see
 		`context_lines`): a small input window asks for the
 		question. <CR> sends it, <Esc> cancels.
+		In the answer window: close it.
 
 :OpencodePeek {question}
 		Ask {question} about the lines around the cursor.
@@ -54,11 +57,18 @@ shows the question, prefixed with its state:
   ✗		failed; open it to see the error
   -		cancelled
 
-The line moves with the code when you edit above it. Questions run in the
-background, so several can run at once.
+The line moves with the code when you edit above it, and is hidden while its
+line is deleted (|undo| brings it back). Questions run in the background, so
+several can run at once. Asking again on a line that already has a question
+adds a second one; the newest opens first, and `D` removes it.
+
+When the answer arrives and the cursor has not moved since you asked, the
+answer pops up below the code without taking the focus, like an LSP hover.
+Moving the cursor or entering Insert mode closes it. See `auto_open`.
 
 Opening a question shows the conversation in a floating window below its
-line, and focuses it. The window closes when you leave it; the question stays.
+line, and focuses it (if it is already shown, it is focused). The window
+closes when you leave it; the question stays.
 In it:
 
   i		Ask a follow-up question in the same opencode session.
@@ -87,6 +97,7 @@ Defaults: >lua
       agent = 'plan',
       model = nil,
       context_lines = 20,
+      auto_open = true,
       timeout_ms = 120000,
       extra_args = {},
       ui = {
@@ -105,7 +116,12 @@ agent		The opencode agent that answers. `plan` cannot edit files
 model		Model as `provider/model`. `nil` uses opencode's default.
 context_lines	Lines sent above and below the cursor when no range is
 		given.
+auto_open	Pop up the answer when it arrives, if the cursor has not
+		moved since the question was sent. The pop-up does not
+		take the focus.
 timeout_ms	The request is stopped after this many milliseconds.
+		Cancelling, a timeout or quitting Nvim stops the
+		`opencode run` process and anything it started.
 extra_args	Extra arguments for `opencode run`.
 ui.border	Border of the floating windows, see |nvim_open_win()|.
 ui.max_width	Maximum width of the answer window.

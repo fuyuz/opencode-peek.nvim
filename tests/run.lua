@@ -5,7 +5,9 @@ vim.cmd('runtime plugin/opencode-peek.lua')
 
 local fake = root .. '/tests/fake-opencode'
 local args_file = vim.fn.tempname()
+local stdin_file = vim.fn.tempname()
 vim.env.FAKE_ARGS_FILE = args_file
+vim.env.FAKE_STDIN_FILE = stdin_file
 
 local failures, count = 0, 0
 local code_buf
@@ -65,6 +67,11 @@ end
 
 local function read_args()
   return vim.fn.readfile(args_file)
+end
+
+---The prompt the fake opencode received on stdin.
+local function read_prompt()
+  return table.concat(vim.fn.readfile(stdin_file), '\n')
 end
 
 local function set_buffer(lines, ft)
@@ -145,13 +152,25 @@ test('parser joins text parts and reports tool use', function()
   eq({ text = 'first\n\nsecond', session_id = 's1' }, result)
 end)
 
-test('build_cmd passes agent, model, session and the prompt after --', function()
+test('build_cmd passes agent, model and session, but not the prompt', function()
   require('opencode-peek').setup({ cmd = 'oc', agent = 'plan', model = 'p/m', extra_args = { '--thinking' } })
   local cmd = require('opencode-peek.backend').build_cmd({ prompt = '-x', session_id = 'ses_1', cwd = '.' })
   eq({
     'oc', 'run', '--format', 'json', '--archived', '--agent', 'plan',
-    '--model', 'p/m', '--session', 'ses_1', '--thinking', '--', '-x',
+    '--model', 'p/m', '--session', 'ses_1', '--thinking',
   }, cmd)
+end)
+
+test('setup rejects a fractional context_lines and an empty model', function()
+  local config = require('opencode-peek.config')
+  eq(false, (pcall(config.setup, { context_lines = 1.5 })))
+  eq(false, (pcall(config.setup, { model = '' })))
+end)
+
+test('parser makes a readable message from any error event', function()
+  local p = require('opencode-peek.backend').new_parser()
+  p.feed('{"type":"error","error":{}}')
+  eq('opencode reported an error', (p.finish()))
 end)
 
 local function run_backend(mode)
@@ -172,11 +191,18 @@ local function run_backend(mode)
   end
 end
 
-test('ask returns the answer and session', function()
+test('ask sends the prompt on stdin and returns the answer and session', function()
   local _, wait = run_backend('ok')
   local got = wait()
   eq(nil, got.err)
   eq({ text = 'Line one.\nLine two.', session_id = 'ses_fake' }, got.result)
+  eq('q', read_prompt())
+end)
+
+test('ask times out', function()
+  require('opencode-peek').setup({ cmd = fake, timeout_ms = 200 })
+  local _, wait = run_backend('slow')
+  eq('timed out after 200 ms', wait().err)
 end)
 
 test('ask reports error events', function()
@@ -233,9 +259,9 @@ test('asking leaves a one-line marker and keeps the focus', function()
   eq(nil, peek_win(), 'no window while waiting')
   wait_marker(2, '^  ✓ opencode: what is x%?$')
 
-  local args = table.concat(read_args(), '\n')
-  contains(args, 'Question: what is x?')
-  contains(args, 'local x = 1')
+  local prompt = read_prompt()
+  contains(prompt, 'Question: what is x?')
+  contains(prompt, 'local x = 1')
 end)
 
 test(':OpencodePeek on a marked line opens the conversation', function()
@@ -285,7 +311,7 @@ test(':OpencodePeek with a range sends only those lines and marks the last one',
   set_buffer({ 'one', 'two', 'three' })
   vim.cmd('2,3OpencodePeek q')
   wait_marker(3, '✓')
-  local prompt = table.concat(read_args(), '\n')
+  local prompt = read_prompt()
   contains(prompt, 'Selected lines 2-3:')
   eq(nil, prompt:find('1| one', 1, true))
 end)
@@ -309,7 +335,8 @@ test('a follow-up question continues the session', function()
     return n == 2
   end, 'second answer')
 
-  contains(table.concat(read_args(), ' '), '--session ses_fake -- second')
+  contains(table.concat(read_args(), ' '), '--session ses_fake')
+  eq('second', read_prompt())
   contains(peek_text(), '---\n\n**Q:** second')
   wait_marker(1, 'opencode: first %(%+1%)$')
 end)
@@ -352,6 +379,108 @@ test('D and :OpencodePeekClear remove questions', function()
   eq(nil, markers()[2])
   vim.cmd('OpencodePeekClear')
   eq({}, markers())
+end)
+
+test('the answer pops up unfocused when the cursor has not moved, and moving closes it', function()
+  set_buffer({ 'a', 'b' })
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  local win = vim.api.nvim_get_current_win()
+  vim.cmd('OpencodePeek q')
+  wait_for(function()
+    return peek_win() ~= nil
+  end, 'answer to pop up')
+  eq(win, vim.api.nvim_get_current_win(), 'focus stays in the code')
+  contains(peek_text(), 'Line two.')
+
+  vim.cmd('normal! j')
+  vim.api.nvim_exec_autocmds('CursorMoved', { buffer = code_buf })
+  wait_for(function()
+    return peek_win() == nil
+  end, 'pop-up to close on cursor move')
+end)
+
+test('the answer does not pop up when the cursor moved', function()
+  set_buffer({ 'a', 'b' })
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.cmd('OpencodePeek q')
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  wait_marker(1, '✓')
+  vim.wait(50)
+  eq(nil, peek_win())
+end)
+
+test('auto_open = false keeps only the marker', function()
+  require('opencode-peek').setup({ cmd = fake, auto_open = false })
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeek q')
+  wait_marker(1, '✓')
+  vim.wait(50)
+  eq(nil, peek_win())
+end)
+
+test(':OpencodePeek inside the conversation window closes it', function()
+  set_buffer({ 'a' })
+  vim.cmd('OpencodePeek q')
+  wait_marker(1, '✓')
+  vim.cmd('OpencodePeek')
+  eq(peek_win(), vim.api.nvim_get_current_win())
+  vim.cmd('OpencodePeek')
+  eq(nil, peek_win())
+  eq(1, #vim.tbl_keys(markers()))
+end)
+
+test('a follow-up after a request that never started sends the code again', function()
+  require('opencode-peek').setup({ cmd = '/nonexistent/opencode' })
+  set_buffer({ 'local secret_code = 1' })
+  vim.cmd('OpencodePeek first')
+  wait_marker(1, '✗')
+  require('opencode-peek').setup({ cmd = fake })
+  vim.cmd('OpencodePeek')
+  local ui = require('opencode-peek.ui')
+  local input = ui.input
+  ui.input = function(opts, on_submit)
+    opts.on_close()
+    on_submit('second')
+  end
+  vim.api.nvim_feedkeys('i', 'x', false)
+  ui.input = input
+  wait_marker(1, '✓')
+  local prompt = read_prompt()
+  contains(prompt, 'local secret_code = 1')
+  contains(prompt, 'Question: second')
+  eq(nil, table.concat(read_args(), ' '):find('--session', 1, true))
+end)
+
+test('unloading the buffer drops its questions', function()
+  vim.env.FAKE_MODE = 'slow'
+  set_buffer({ 'a' })
+  vim.bo.bufhidden = 'hide'
+  vim.cmd('OpencodePeek old question')
+  wait_marker(1, 'old question')
+  local buf = code_buf
+  vim.cmd('enew | bunload! ' .. buf)
+  vim.cmd('buffer ' .. buf)
+  set_buffer({ 'a' })
+  vim.env.FAKE_MODE = nil
+  vim.cmd('OpencodePeek new question')
+  wait_marker(1, '✓ opencode: new question$')
+  vim.wait(300) -- the old thread's spinner would redraw within 100 ms
+  eq('✓ opencode: new question', markers()[1])
+end)
+
+test('deleting the line hides its question, undo brings it back', function()
+  set_buffer({ 'a', 'b', 'c' })
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.cmd('OpencodePeek q')
+  wait_marker(2, '✓')
+  vim.cmd('normal! j')
+  vim.cmd('2delete')
+  vim.wait(50)
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  eq(false, require('opencode-peek').open())
+  vim.cmd('silent undo')
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  eq(true, require('opencode-peek').open())
 end)
 
 io.write(('\n%d tests, %d failures\n'):format(count, failures))
