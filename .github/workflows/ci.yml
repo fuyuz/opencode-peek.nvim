@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (Neovim ${{ matrix.version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported release, the latest release, and nightly.
+        version: [v0.11.7, stable, nightly]
+    # A nightly breakage should be looked at, but not block.
+    continue-on-error: ${{ matrix.version == 'nightly' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: rhysd/action-setup-vim@v1.6.2
+        with:
+          neovim: true
+          version: ${{ matrix.version }}
+      - run: nvim --version
+      - run: make test
+      - name: Check the help file
+        run: nvim --clean --headless -c 'try | helptags doc | catch | echo v:exception | cquit | endtry' -c 'qa'
