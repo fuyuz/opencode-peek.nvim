@@ -1,5 +1,6 @@
 version: 2
 updates:
+  # Updates the pinned commits in .github/workflows/actions.lock in the same pull request.
   - package-ecosystem: github-actions
     directory: /
     schedule:
